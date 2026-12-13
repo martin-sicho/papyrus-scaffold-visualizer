@@ -7,13 +7,16 @@ On: 22.05.23, 10:12
 import logging
 import os
 
-from qsprpred.data import QSPRDataset, MoleculeTable
+from qsprpred.data import QSPRTable, MoleculeTable
 from qsprpred.data.sources.papyrus import Papyrus
 from qsprpred.data import ScaffoldSplit
 from qsprpred.data.descriptors.fingerprints import MorganFP
 from qsprpred.data.processing.feature_filters import LowVarianceFilter, HighCorrelationFilter
+from qsprpred.data import DatasetPipeline
+from qsprpred.models import Assessor
 from qsprpred.data.chem.scaffolds import BemisMurcko
 from qsprpred.models.scikit_learn import SklearnModel
+from sklearn.model_selection import KFold
 
 
 def fetch_example_dataset():
@@ -34,6 +37,7 @@ def fetch_example_dataset():
     quality = "high"
     papyrus = Papyrus(
         data_dir="./data",
+        version="2024.09",
         stereo=False,
         descriptors=None,
         plus_only=True
@@ -57,32 +61,32 @@ def prepare_example_dataset(mol_table, target_props, force_build=False):
 
     Returns:
         QSPRDataset: the prepared data set
+        DatasetPipeline: the dataset preparation pipeline
 
     """
 
-    dataset = QSPRDataset.fromMolTable(mol_table, target_props=target_props)
-    dataset.featureNames = mol_table.getDescriptorNames()
-    dataset.loadDescriptorsToSplits()
+    dataset = QSPRTable.fromMolTable(mol_table, target_props=target_props)
     if not force_build and not dataset.hasDescriptors():
-        split = ScaffoldSplit(
-            scaffold=BemisMurcko(),
-            test_fraction=0.2
-        )
-        lv = LowVarianceFilter(0.05)
-        hc = HighCorrelationFilter(0.8)
-        dataset.prepareDataset(
-            split=split,
-            feature_calculators=[MorganFP(radius=3, nBits=2048)],
-            feature_filters=[lv, hc]
-        )
-        dataset.save()
+        dataset.addDescriptors([MorganFP(radius=3, nBits=2048)])
     else:
-        print("Data set already prepared. Preparation skipped.")
-    print(f"Number of samples train set: {len(dataset.y)}")
+        print("Descriptors already prepared. Preparation skipped.")
+    split = ScaffoldSplit(
+        scaffold=BemisMurcko(),
+        test_fraction=0.2
+    )
+    lv = LowVarianceFilter(0.05)
+    hc = HighCorrelationFilter(0.8)
+    pipeline = DatasetPipeline(
+        steps={"lv": lv, "hc": hc},
+    )
+    dataset.addSplit(split, "scaffoldsplit")
+    dataset.save()
+    print(f"Number of samples train set: {len(dataset)}")
+    _, test_ids = dataset.getSplit("scaffoldsplit", "ids")[0]
     print(
-        f"Number of samples test set: {len(dataset.y_ind)}, {len(dataset.y_ind) / len(dataset.df) * 100}%")
+        f"Number of samples test set: {len(test_ids)}, {len(test_ids) / len(dataset) * 100}%")
 
-    return dataset
+    return dataset, pipeline
 
 
 def fetch_example_models(models, target_props, force_build=False):
@@ -104,7 +108,7 @@ def fetch_example_models(models, target_props, force_build=False):
     fitted_models = []
     used_datasets = []
     for model, prop in zip(models, target_props):
-        dataset = prepare_example_dataset(dataset, prop, force_build=force_build)
+        ds, pipeline = prepare_example_dataset(dataset, prop, force_build=force_build)
         model = SklearnModel(
             base_dir='data',
             alg=model,
@@ -113,14 +117,23 @@ def fetch_example_models(models, target_props, force_build=False):
 
         # only train if required
         if force_build or not os.path.exists(model.metaFile):
-            from qsprpred.models.assessment.methods import CrossValAssessor, \
-                TestSetAssessor
-            metric = "roc_auc" if dataset.targetProperties[0].task.isClassification() else "r2"
-            CrossValAssessor(scoring=metric)(model, dataset)
-            TestSetAssessor(scoring=metric)(model, dataset)
-            model.fitDataset(dataset)
+            metric = "roc_auc" if ds.targetProperties[0].task.isClassification() else "r2"
+            
+            train_ids, test_ids = ds.getSplit("scaffoldsplit", "ids")[0]
+            crossval = Assessor(
+                name="cross-validation",
+                scoring = metric,
+                split=KFold(n_splits=5, shuffle=True, random_state=42),
+            )
+            print(crossval(model, ds[train_ids], pipeline))
+
+            # and on the test set
+            testval = Assessor(name="test-set", scoring = metric, split="scaffoldsplit")
+            print(testval(model, ds, pipeline))
+            
+            model.fitDataset(ds, pipeline)
 
         fitted_models.append(model)
-        used_datasets.append(dataset)
+        used_datasets.append(ds)
 
     return fitted_models, used_datasets

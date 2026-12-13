@@ -11,10 +11,11 @@ import molplotly
 import pandas as pd
 import plotly.express as px
 from qsprpred import ModelTasks
-from qsprpred.data import MoleculeTable, QSPRDataset
+from qsprpred.data import MoleculeTable, QSPRTable
 from qsprpred.data.descriptors.sets import DataFrameDescriptorSet
-from qsprpred.models import QSPRModel
+from qsprpred.models import QSPRModel 
 from qsprpred.plotting.base_plot import ModelPlot
+from copy import deepcopy
 
 from scaffviz.clustering.manifold import Manifold
 from typing import List, Literal
@@ -41,7 +42,7 @@ class Plot:
     def getOpenApps(self):
         return self.open_apps
 
-    def plot(self, table : MoleculeTable, x : str = None, y : str = None, color_by : str = None, card_data = tuple(), title_data : str | None = None, port=9292, recalculate=False, mols_per_scaffold_group : int = 10, interactive = True, viewport_height = "100%",  **kwargs):
+    def plot(self, table : MoleculeTable, x : str = None, y : str = None, color_by : str = None, card_data = tuple(), title_data : str | None = None, port=9292, recalculate=False, mols_per_scaffold_group : int = 10, interactive = True, viewport_height = 650,  **kwargs):
         """
         Plot the dataset using the manifold or custom `DataSet` fields. The plot is interactive and runs as a web app on the specified port.
 
@@ -62,7 +63,7 @@ class Plot:
         Returns:
             `None`
         """
-        title_data = title_data or table.smilesCol
+        title_data = title_data or table.smilesProp
         table = ManifoldTable.fromMolTable(table, name=f"{table.name}_manifold")
         manifold_cols = table.addManifoldData(self.manifold, recalculate=recalculate) if self.manifold else (x, y)
         if not manifold_cols[0] and not manifold_cols[1]:
@@ -104,7 +105,7 @@ class Plot:
         # interactive plot:
         excluded = df.columns[df.columns.str.contains('RDMol')].tolist() + list(table.getDescriptorNames()) + list(manifold_cols) + df.columns[~df.columns.isin(card_data)].tolist()
         included = [title_data] + [col for col in df.columns if col not in excluded]
-        smiles_col = [table.smilesCol] + table.getScaffoldNames() if table.hasScaffolds else [table.smilesCol]
+        smiles_col = [table.smilesProp] + table.getScaffoldNames() if table.hasScaffolds else [table.smilesProp]
         app_scatter = molplotly.add_molecules(fig=fig,
           df=df,
           smiles_col=smiles_col,
@@ -115,16 +116,16 @@ class Plot:
         )
 
         self.open_apps[port] = app_scatter
-        app_scatter.run_server(
-            mode='inline',
+        app_scatter.run(
+            jupyter_mode='inline',
             port=port,
-            height=viewport_height,
+            jupyter_height=viewport_height,
         )
 
 class ModelPerformancePlot(ModelPlot):
 
-    def __init__(self, manifold : Manifold, models: List[QSPRModel], datasets : List[QSPRDataset], ports: List[int],card_props = None, plot_type = Literal["errors", "splits", "predictions", "labels"], async_execution=True):
-        super().__init__(models)
+    def __init__(self, manifold : Manifold, models: List[QSPRModel], datasets : List[QSPRTable], assessments : List[str], ports: List[int], card_props = None, plot_type = Literal["errors", "splits", "predictions", "labels"], async_execution=True):
+        super().__init__(models, assessments)
         # some checks
         if len(ports) != len(set(ports)):
             raise ValueError("Ports must be unique.")
@@ -192,45 +193,44 @@ class ModelPerformancePlot(ModelPlot):
             df[col_pred] = [f"Class_{int(x)}" for x in df[col_pred]]
         return df, col_label, col_pred, col_err, cols_probas
 
-    def getCVData(self, model, target_prop):
-        cv_path = self.cvPaths[model]
-        df, col_label, col_pred, col_err, cols_probas = self.getPerfData(cv_path, model, target_prop)
-        df["TestSet"] = [f"Fold_{int(x) + 1}" for x in df["Fold"]]
-        del df["Fold"]
-        return df, col_label, col_pred, col_err, cols_probas
-
-    def getIndData(self, model, target_prop):
-        ind_path = self.indPaths[model]
-        df, col_label, col_pred, col_err, cols_probas = self.getPerfData(ind_path, model, target_prop)
-        df["TestSet"] = "Independent"
-        return df, col_label, col_pred, col_err, cols_probas
-
     def make(self, show=True, save=False):
         """Make the plot."""
 
         for model_idx, model in enumerate(self.datasets.keys()):
             port = self.ports[model_idx]
             ds = self.datasets[model]
-            df_cv, col_label, col_pred, col_err, cols_probas = self.getCVData(model, model.targetProperties[0])
-            df_ind, col_label, col_pred, col_err, cols_probas = self.getIndData(model, model.targetProperties[0])
-            df_all = pd.concat([df_cv, df_ind])
+            assessments = {}
+            for assessment, path_as in self.assesmentPaths[model].items():
+                df_cv, col_label, col_pred, col_err, cols_probas = self.getPerfData(path_as, model, model.targetProperties[0])
+                assessments[assessment] = df_cv
+            df_all = (
+                pd.concat(assessments, names=["assessment", "row_id"])
+                .reset_index(level="assessment")
+            )
+            
+            df_all = df_all.query("Set == 'Test'")
 
             # create a molecule table with the required data
-            manifold_cols = ds.getSubset(f"{self.manifold}_")
-            if manifold_cols is None:
-                manifold_cols = []
+            if any([prop.startswith(str(self.manifold)) for prop in ds.getProperties()]):
+                manifold_cols = [prop for prop in ds.getProperties() if prop.startswith(str(self.manifold))]
             else:
-                manifold_cols = manifold_cols.columns.tolist()
-            ds_subset = ds.getDF()[[ds.smilesCol] + self.cardProps + ds.indexCols + manifold_cols]
+                manifold_cols = []
+            ds_subset = ds.getDF()[[ds.smilesProp] + self.cardProps + [ds.idProp] + manifold_cols]
             df_all = ds_subset.merge(df_all, left_index=True, right_index=True)
-            mt = MoleculeTable(f"{model.name}_perfplot_{self.plotType}_p{port}", df=df_all, smiles_col=ds.smilesCol, index_cols=ds.indexCols)
-            features = ds.getFeatures(concat=True)
+            
+            mt = MoleculeTable.fromDF(f"{model.name}_perfplot_{self.plotType}_p{port}", df=df_all, smiles_col=ds.smilesProp)
+
+            # ugly workaround for applying the pipeline to the descriptors on the manifold table
+            # also applies pipeline fitted on whole dataset; unlike how trainingdata was collected
+            mt.addDescriptors([deepcopy(descriptors.calculator) for descriptors in ds.descriptors])
+            features = model.pipeline.apply(mt.getDescriptors())[0]
+            mt.dropDescriptorSets([descriptors.calculator for descriptors in ds.descriptors])
             mt.addDescriptors([DataFrameDescriptorSet(features)])
 
             # create a server for the current plot
             plt_map = {
                 "errors" : col_err,
-                "splits" : "TestSet",
+                "splits" : "assessment",
                 "predictions" : col_pred,
                 "labels" : col_label,
             }
@@ -240,8 +240,8 @@ class ModelPerformancePlot(ModelPlot):
                     runningApps[port]["plot"] = plot
                     plot.plot(
                         mt,
-                        title_data=mt.indexCols[0],
-                        card_data=mt.indexCols + ["TestSet", col_label, col_pred, col_err] + cols_probas + self.cardProps,
+                        title_data=mt.idProp,
+                        card_data=[mt.idProp] + ["assessment", col_label, col_pred, col_err] + cols_probas + self.cardProps,
                         color_by=plt_map[self.plotType],
                         port=port,
                         interactive=True,
@@ -257,11 +257,11 @@ class ModelPerformancePlot(ModelPlot):
             self.runningApps[port]['plot_type'] = self.plotType
             self.runningApps[port]['table'] = mt
             if self.asyncExecution:
-                thr = threading.Thread(target=plot_server(port, self.runningApps))
+                thr = threading.Thread(target=server, daemon=True)
                 thr.start()
                 # sleep to give the server time to start
-                time.sleep(1)
                 self.runningApps[port]['thread'] = thr
+                time.sleep(1)
             else:
                 server()
 
