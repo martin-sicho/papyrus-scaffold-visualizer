@@ -6,7 +6,7 @@ On: 02.11.22, 14:09
 """
 from qsprpred.data.descriptors.fingerprints import MorganFP
 
-from examples.utils import fetch_example_dataset
+from utils import fetch_example_dataset
 from scaffviz.clustering.manifold import TSNE
 from scaffviz.depiction.plot import Plot
 
